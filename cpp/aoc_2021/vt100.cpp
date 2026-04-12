@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <iostream>
+#include <numeric>
 #include <string_view>
 
 enum class IoStatus {
@@ -23,47 +24,159 @@ struct IoResult {
     static constexpr IoResult make_done(std::size_t bytes) { return {IoStatus::Done, bytes};}
 };
 
+#include <fcntl.h>
+#include <unistd.h>
+
+int fd = 0;
 static auto state = 1;
 IoResult vt100_read(void * buffer, std::size_t count) {
-
-    auto str = std::string_view{};
-
-    switch(state) {
-        case 1: str = "\bcom\x1B"; break;
-        case 2: str = "[4Dmand1\b\r\n"; break;
-        default: exit(0);
-    }
-
-    
-
-    if (count < str.size()) {
-        return IoResult::make_timeout();
-    }
-    memcpy(buffer, str.data(), str.size());
- 
-    return IoResult::make_done(str.size());
+    return IoResult::make_done(read(fd, buffer, count));
 }
     
-IoResult vt100_write(void * buffer, std::size_t count) {
-    return IoResult::make_done(count);
+IoResult vt100_write(char const * buffer, std::size_t count) {
+    return IoResult::make_done(write(fd, buffer, count));
 }
 
+template<std::size_t Capacity>
+struct Line {
+
+    bool insert(char c) noexcept {
+        
+        if (m_size == Capacity) {
+            return false;
+        }
+
+        if (m_pos != m_size) {
+            std::copy(&m_buffer[m_pos], &m_buffer[m_size], &m_buffer[m_pos + 1]);
+        }
+
+        m_buffer[m_pos] = c;
+        ++m_size;
+        ++m_pos;
+
+        return true;
+    }
+
+    void erase() noexcept {
+        if (m_pos == 0) {
+            return;
+        }
+
+        if (m_pos != m_size) {
+            std::copy(&m_buffer[m_pos], &m_buffer[m_size], &m_buffer[m_pos - 1]);
+        }
+        
+        --m_pos;
+        --m_size;
+
+    }
+
+    void clear() noexcept {
+        m_size = 0;
+        m_pos = 0;
+    }
+
+    void move_cursor_by_word(std::int32_t n) {
+
+        //TODO: Clean this
+        if (m_size == 0) {
+            return;
+        }
+
+        auto sign = n < 0 ? -1 : 1;
+        auto mag = n * sign;
+
+        for(auto i = std::size_t{0}; i < mag; ++i) {
+            
+            if (sign > 0) {
+
+                if (m_pos == m_size) {
+                    return;
+                }
+
+                
+                for(auto use_alpha_num = std::isalnum(m_buffer[m_pos]); m_pos != m_size; ++m_pos) {
+                    if (use_alpha_num ^ std::isalnum(m_buffer[m_pos])) {
+                        break;
+                    }
+                }
+
+            } else {
+                
+                if (m_pos == 0) {
+                    return;
+                }
+                
+                
+                for(auto use_alpha_num = std::isalnum(m_buffer[m_pos - 1]); m_pos != 0; --m_pos) {
+                    if (use_alpha_num ^ std::isalnum(m_buffer[m_pos - 1])) {
+                        break;
+                    }
+                }
+
+            }
+            
+        }
+
+    }
+
+    void move_cursor_relative(std::int32_t n) noexcept {
+            m_pos = std::clamp(m_pos + n, std::int32_t{0}, static_cast<std::int32_t>(m_size));
+    }
+
+
+    void end() noexcept {
+        m_pos = m_size;
+    }
+
+    void home() noexcept {
+        m_pos = 0;
+    }
+
+    std::string_view view() const {
+        return {m_buffer.data(), m_size};
+    }
+
+    static constexpr std::size_t capacity() {
+        return Capacity;
+    }
+
+    auto cursor() const noexcept {
+        return m_pos;
+    }
+
+private:
+
+    std::size_t m_size = 0;
+    std::int32_t m_pos = 0;
+    std::array<char, Capacity> m_buffer;
+
+};
 
 class Terminal {
 
-    enum class Mode {
+    enum class KeyMode {
         Normal,
         Escape
     };
 
+    enum class Modifier : uint8_t {
+        None = 0,
+        Alt = 3,
+        Ctrl = 5,
+        Shift = 2
+    };
+
     static constexpr char ESC = '\x1B';
     static constexpr char CTRL_C = '\x03';
+    static constexpr char DEL = '\x7F';
 
     enum class AnsiControlSequenceCommand : char {
         CursorUp = 'A',
         CursorDown = 'B',
         CursorForward = 'C',
         CursorBack = 'D',
+        Jump = '~'
     };
 
 public:
@@ -92,36 +205,38 @@ public:
         for(auto const c : read_view) {
         
             switch (m_mode) {
-                case Mode::Normal: {
+                case KeyMode::Normal: {
                     
                     if (c == ESC) {
-                        m_mode = Mode::Escape;
+                        m_mode = KeyMode::Escape;
                         clear_esc_buffer();
                         break;
                     } else if (c == '\r') {
                         // Ignore '\r'
-                        break;
+                        return SpinResult::CommandAvailable;
                     } else if (c == '\n') {
                         //TODO: What to do if there are bytes in the read buffer
+                        save_to_history();
                         return SpinResult::CommandAvailable;
-                    } else if (c == '\b') {
-                        erase_line_buffer();
+                    } else if (c == '\b' || c == DEL) {
+                        m_line.erase();
                         break;
                     } else if (c == '\t') {
                         //TODO: Auto complete
                         break;
                     } else if (c == CTRL_C) {
-                        clear_line_buffer();
+                        m_line.clear();
                         clear_esc_buffer();
                         return SpinResult::Ok;
                     }
 
-                    if(!insert_line_buffer(c)) {
+                    
+                    if(!m_line.insert(c)) {
                         return SpinResult::BufferFull;
                     }
                 }
                 break;
-                case Mode::Escape: {
+                case KeyMode::Escape: {
                     
                     // TODO: Handle what happens when buffer is full
                     if(!insert_escape_sequence_buffer(c)) {
@@ -129,7 +244,7 @@ public:
                     }
 
                     if(process_escape_sequence_buffer()) {
-                        m_mode = Mode::Normal;
+                        m_mode = KeyMode::Normal;
                         clear_esc_buffer();
                     } 
 
@@ -144,54 +259,43 @@ public:
     }
 
     std::string_view line_buffer() const {
-        return std::string_view{cbegin(m_line_buffer), m_line_size};
+        return m_line.view();
     }
 
-    void clear_line_buffer() {
-        m_line_pos = 0;
-        m_line_size = 0;
-
+    int32_t line_cursor() const {
+        return m_line.cursor();
     }
 
+    void reset() {
+        m_line.clear();
+        clear_esc_buffer();
+    }
 private:
+
+    void save_to_history() {
+
+    }
+
+    void history_move_by(std::int8_t n) {
+        m_history_pos = std::clamp(
+            static_cast<std::int8_t>(m_history_pos + n),
+            std::int8_t{-1}, static_cast<std::int8_t>(m_history_size - 1)
+        );
+
+        if (m_history_pos != -1) {
+            m_line.clear();
+        }
+
+        // memcpy(m_line_buffer.data(), m_history[m_history_pos].data(), m_history_pos);
+        
+    }
 
     void clear_esc_buffer() {
         m_esc_size = 0;
     }
 
     void erase_line_buffer() {
-        if (m_line_pos == 0) {
-            return;
-        }
-
-        if (m_line_pos != m_line_size) {
-            std::copy(&m_line_buffer[m_line_pos], &m_line_buffer[m_line_size], &m_line_buffer[m_line_pos - 1]);
-        }
         
-        --m_line_pos;
-        --m_line_size;
-
-        return;
-
-    }
-
-    bool insert_line_buffer(char c) {
-
-        if (m_line_size == m_line_buffer.size()) {
-            return false;
-        }
-
-        if (m_line_pos == m_line_size) {
-            m_line_buffer[m_line_pos] = c;
-        } else {
-            std::copy(&m_line_buffer[m_line_pos], &m_line_buffer[m_line_size], &m_line_buffer[m_line_pos + 1]);
-            m_line_buffer[m_line_pos] = c;
-        }
-        
-        ++m_line_pos;
-        ++m_line_size;
-
-        return true;
     }
 
     bool insert_escape_sequence_buffer(char c) {
@@ -217,61 +321,115 @@ private:
         }
 
         auto const & command = m_esc_buffer[m_esc_size - 1];
-        if (m_esc_buffer[0] == '[' && !std::isalpha(command)) {
+
+        auto is_command = [](char c) {
+            return c != ';' && !std::isdigit(c);
+        };
+        if (!is_command(command)) {
             return false;
         }
         
+        auto const param_begin = &m_esc_buffer[1];
+
+        auto parse_cursor_command = [&](){
+            auto modifier = Modifier::None;
+            auto pos = uint32_t{1};
+            if (param_begin == &command) {
+                return std::tuple{true, pos, modifier};
+            }
+
+            auto result = std::from_chars(param_begin, &command, pos);
+            if (result.ec != std::errc{}) {
+                return std::tuple{false, pos, modifier};
+            }
+        
+
+            if (*result.ptr != ';') {
+                return std::tuple{false, pos, modifier};
+            }
+            
+            
+            result = std::from_chars(++result.ptr, &command, *reinterpret_cast<std::uint8_t*>(&modifier));
+            if (result.ec != std::errc{}) {
+                return std::tuple{false, pos, modifier};
+            }
+
+            return std::tuple{true, pos, modifier};
+        };
+
         switch (static_cast<AnsiControlSequenceCommand>(command)) {
             case AnsiControlSequenceCommand::CursorUp:{
-                auto n = m_line_pos;
-                auto conv_result = std::from_chars(&m_esc_buffer[1], &command, n);
-                if (conv_result.ec != std::errc{} || conv_result.ptr != &command) {
+
+                auto [success, n, modifier] = parse_cursor_command();
+                if(!success) {
                     return true;
                 }
-                std::cout << std::format("Cursor Up by [{}]\r\n", n);
+
+                history_move_by(n);
                 return true;
             }
             case AnsiControlSequenceCommand::CursorDown:{
-                auto n = m_line_pos;
-                auto conv_result = std::from_chars(&m_esc_buffer[1], &command, n);
-                if (conv_result.ec != std::errc{} || conv_result.ptr != &command) {
+
+                auto [success, n, modifier] = parse_cursor_command();
+                if(!success) {
                     return true;
                 }
-                std::cout << std::format("Cursor Down by [{}]\r\n", n);
+
+                history_move_by(-n);
                 return true;
             }
             case AnsiControlSequenceCommand::CursorForward:{
-                auto n = m_line_pos;
-                auto conv_result = std::from_chars(&m_esc_buffer[1], &command, n);
-                if (conv_result.ec != std::errc{} || conv_result.ptr != &command) {
+                
+                auto [success, n, modifier] = parse_cursor_command();
+                
+                if(!success) {
                     return true;
                 }
-                std::cout << std::format("Cursor Forward by [{}]\r\n", n);
-                auto const new_position = m_line_pos + n;
-                if(new_position < m_line_size) {
-                    m_line_pos = new_position;
+
+                if(modifier == Modifier::Alt || modifier == Modifier::Ctrl) {
+                    m_line.move_cursor_by_word(n);
                 } else {
-                    m_line_pos = m_line_size;
+                    m_line.move_cursor_relative(n);
+                }
+                
+                return true;
+            }
+            case AnsiControlSequenceCommand::CursorBack:{
+                auto [success, n, modifier] = parse_cursor_command();
+
+                if(!success) {
+                    return true;
+                }
+
+                if(modifier == Modifier::Alt || modifier == Modifier::Ctrl) {
+                    m_line.move_cursor_by_word(-n);
+                } else {
+                    m_line.move_cursor_relative(-n);
                 }
 
                 return true;
             }
-            case AnsiControlSequenceCommand::CursorBack:{
-                auto n = m_line_pos;
-                auto conv_result = std::from_chars(&m_esc_buffer[1], &command, n);
-                if (conv_result.ec != std::errc{} || conv_result.ptr != &command) {
+            case AnsiControlSequenceCommand::Jump:{
+                auto n = uint32_t{};
+                if (std::from_chars(param_begin, &command, n).ec != std::errc{}) {
                     return true;
                 }
-                std::cout << std::format("Cursor Back by [{}]\r\n", n);
 
-                auto const new_position = m_line_pos - n;
-                if(new_position > 0) {
-                    m_line_pos = new_position;
+                if (n == 1) {
+                    m_line.home();
+                } else if (n == 4) {
+                    m_line.end();
                 } else {
-                    m_line_pos = 0;
+                    std::cout << std::format("Unhandled jump command {} \r\n", n);
                 }
 
                 return true;
+            }
+            default: {
+                std::cout << std::format(
+                    "Unhandled control sequence \\e{} \r\n",
+                    std::string_view(m_esc_buffer.data(), m_esc_size)
+                );
             }
         }
 
@@ -282,34 +440,48 @@ private:
     static constexpr std::size_t line_buffer_capacity = 64;
     static constexpr std::size_t read_buffer_capacity = 64;
     static constexpr std::size_t esc_buffer_capacity = 32;
+    static constexpr std::size_t history_capacity = 5;
 
-    std::array<char, line_buffer_capacity> m_line_buffer;
-    std::size_t m_line_size = 0;
-    std::int32_t m_line_pos = 0;
-
+    Line<line_buffer_capacity> m_line = {};
+    
     std::array<char, read_buffer_capacity> m_read_buffer;
     std::size_t m_read_buffer_size = 0;
 
     std::array<char, esc_buffer_capacity> m_esc_buffer;
     std::size_t m_esc_size = 0;
 
-    Mode m_mode = Mode::Normal;
+    std::array<Line<line_buffer_capacity>, history_capacity> m_history;
+    std::int8_t m_history_pos = -1;
+    std::int8_t m_history_size = 0;
+
+    KeyMode m_mode = KeyMode::Normal;
 };
 
 int main(int argc, char ** argv) {
 
+    fd = open("/dev/pts/8", O_RDWR);
     auto terminal = Terminal();
+    static constexpr auto prompt = std::string_view{"> "};
 
 
+    vt100_write(prompt.data(), prompt.size());
     while(true) {
         auto const result = terminal.spin_once();
 
         if(result == Terminal::SpinResult::CommandAvailable) {
-            std::cout << std::format("Processing Line {} \r\n", terminal.line_buffer());
+            auto s = terminal.line_buffer();
+            vt100_write("\r\n", 2);
+            auto response = std::format("Processing Line {} \r\n", s);
+            vt100_write(response.c_str(), response.size());
+            std::cout << response;
+            terminal.reset();
+            vt100_write(prompt.data(), prompt.size());
         } else if(result == Terminal::SpinResult::BufferFull) {
             std::cout << "Buffer full truncating input...";
-        } 
-        ++state;
+        } else {
+            auto response = std::format("\x1B[2K\x1B[1G{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + prompt.size());
+            vt100_write(response.c_str(), response.size());
+        }
     }
 
 
