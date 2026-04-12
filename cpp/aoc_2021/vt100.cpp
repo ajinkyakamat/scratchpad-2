@@ -29,8 +29,8 @@ IoResult vt100_read(void * buffer, std::size_t count) {
     auto str = std::string_view{};
 
     switch(state) {
-        case 1: str = "com\x1B"; break;
-        case 2: str = "[4Dmand1\r\n"; break;
+        case 1: str = "\bcom\x1B"; break;
+        case 2: str = "[4Dmand1\b\r\n"; break;
         default: exit(0);
     }
 
@@ -57,6 +57,8 @@ class Terminal {
     };
 
     static constexpr char ESC = '\x1B';
+    static constexpr char CTRL_C = '\x03';
+
     enum class AnsiControlSequenceCommand : char {
         CursorUp = 'A',
         CursorDown = 'B',
@@ -86,14 +88,15 @@ public:
         }
         
         auto const read_view = std::string_view{cbegin(m_read_buffer), read_result.bytes_read};
+        
         for(auto const c : read_view) {
-            
+        
             switch (m_mode) {
                 case Mode::Normal: {
-                    //TODO: Optimize by looking for escape and then inserting at once
-
+                    
                     if (c == ESC) {
                         m_mode = Mode::Escape;
+                        clear_esc_buffer();
                         break;
                     } else if (c == '\r') {
                         // Ignore '\r'
@@ -101,6 +104,16 @@ public:
                     } else if (c == '\n') {
                         //TODO: What to do if there are bytes in the read buffer
                         return SpinResult::CommandAvailable;
+                    } else if (c == '\b') {
+                        erase_line_buffer();
+                        break;
+                    } else if (c == '\t') {
+                        //TODO: Auto complete
+                        break;
+                    } else if (c == CTRL_C) {
+                        clear_line_buffer();
+                        clear_esc_buffer();
+                        return SpinResult::Ok;
                     }
 
                     if(!insert_line_buffer(c)) {
@@ -117,7 +130,7 @@ public:
 
                     if(process_escape_sequence_buffer()) {
                         m_mode = Mode::Normal;
-                        m_esc_size = 0;
+                        clear_esc_buffer();
                     } 
 
                 }
@@ -134,7 +147,33 @@ public:
         return std::string_view{cbegin(m_line_buffer), m_line_size};
     }
 
+    void clear_line_buffer() {
+        m_line_pos = 0;
+        m_line_size = 0;
+
+    }
+
 private:
+
+    void clear_esc_buffer() {
+        m_esc_size = 0;
+    }
+
+    void erase_line_buffer() {
+        if (m_line_pos == 0) {
+            return;
+        }
+
+        if (m_line_pos != m_line_size) {
+            std::copy(&m_line_buffer[m_line_pos], &m_line_buffer[m_line_size], &m_line_buffer[m_line_pos - 1]);
+        }
+        
+        --m_line_pos;
+        --m_line_size;
+
+        return;
+
+    }
 
     bool insert_line_buffer(char c) {
 
