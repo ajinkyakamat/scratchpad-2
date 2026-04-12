@@ -30,7 +30,11 @@ struct IoResult {
 int fd = 0;
 static auto state = 1;
 IoResult vt100_read(void * buffer, std::size_t count) {
-    return IoResult::make_done(read(fd, buffer, count));
+    auto const bytes_read = read(fd, buffer, count);
+    if (bytes_read == -1) {
+        return IoResult::make_timeout();
+    }
+    return IoResult::make_done(bytes_read);
 }
     
 IoResult vt100_write(char const * buffer, std::size_t count) {
@@ -185,6 +189,7 @@ public:
     enum class SpinResult {
         BufferFull,
         CommandAvailable,
+        BufferUpdated,
         Ok,
         Error
     };
@@ -214,8 +219,18 @@ public:
                         break;
                     } else if (c == '\n' || c == '\r') {
                         //TODO: What to do if there are bytes in the read buffer
-                        save_to_history();
-                        return SpinResult::CommandAvailable;
+                        auto const line_view = m_line.view();
+                        auto const has_content = std::all_of(
+                            cbegin(line_view), cend(line_view),
+                            [](char const c) {return std::isspace(c);}
+                        );
+                        if(has_content){
+                            reset();
+                            return SpinResult::BufferUpdated;
+                        } else {
+                            save_to_history();
+                            return SpinResult::CommandAvailable;
+                        }
                     } else if (c == '\b' || c == DEL) {
                         m_line.erase();
                         break;
@@ -225,7 +240,7 @@ public:
                     } else if (c == CTRL_C) {
                         m_line.clear();
                         clear_esc_buffer();
-                        return SpinResult::Ok;
+                        return SpinResult::BufferUpdated;
                     }
 
                     
@@ -253,7 +268,7 @@ public:
 
 
 
-        return SpinResult::Ok;
+        return SpinResult::BufferUpdated;
     }
 
     std::string_view line_buffer() const {
@@ -467,7 +482,7 @@ private:
 
 int main(int argc, char ** argv) {
 
-    fd = open("/dev/pts/5", O_RDWR);
+    fd = open("/dev/pts/3", O_RDWR | O_NONBLOCK);
     auto terminal = Terminal();
     static constexpr auto prompt = std::string_view{"\x1B[2K\x1B[1G> "};
 
@@ -485,8 +500,8 @@ int main(int argc, char ** argv) {
             vt100_write(prompt.data(), prompt.size());
         } else if(result == Terminal::SpinResult::BufferFull) {
             std::cout << "Buffer full truncating input...";
-        } else {
-            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 3);
+        } else if (result == Terminal::SpinResult::BufferUpdated) {
+            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 2);
             vt100_write(response.c_str(), response.size());
         }
     }
