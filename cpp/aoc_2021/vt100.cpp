@@ -47,7 +47,8 @@ struct Line {
         }
 
         if (m_pos != m_size) {
-            std::copy(&m_buffer[m_pos], &m_buffer[m_size], &m_buffer[m_pos + 1]);
+            auto end = m_size == m_buffer.size() ? &m_buffer[m_size - 1] : &m_buffer[m_size];
+            std::copy(&m_buffer[m_pos], end, &m_buffer[m_pos + 1]);
         }
 
         m_buffer[m_pos] = c;
@@ -211,10 +212,7 @@ public:
                         m_mode = KeyMode::Escape;
                         clear_esc_buffer();
                         break;
-                    } else if (c == '\r') {
-                        // Ignore '\r'
-                        return SpinResult::CommandAvailable;
-                    } else if (c == '\n') {
+                    } else if (c == '\n' || c == '\r') {
                         //TODO: What to do if there are bytes in the read buffer
                         save_to_history();
                         return SpinResult::CommandAvailable;
@@ -274,6 +272,17 @@ private:
 
     void save_to_history() {
 
+        m_history_pos = -1; //TODO: Maybe seperate this
+        
+        //TODO: 
+        auto end = m_history_size == m_history.size() ? &m_history[m_history_size - 1] : &m_history[m_history_size];
+        m_history_size +=  m_history_size != m_history.size();
+        std::copy(m_history.begin(), end, m_history.begin() + 1);
+        m_history[0] = m_line;
+
+        for(auto i = 0; i < m_history_size; ++i) {
+            std::cout << std::format("H{}. {}\r\n", i, m_history[i].view());
+        }
     }
 
     void history_move_by(std::int8_t n) {
@@ -282,12 +291,11 @@ private:
             std::int8_t{-1}, static_cast<std::int8_t>(m_history_size - 1)
         );
 
-        if (m_history_pos != -1) {
-            m_line.clear();
+        if (m_history_pos == -1) {
+            return;
         }
 
-        // memcpy(m_line_buffer.data(), m_history[m_history_pos].data(), m_history_pos);
-        
+        m_line = m_history[m_history_pos];
     }
 
     void clear_esc_buffer() {
@@ -459,10 +467,9 @@ private:
 
 int main(int argc, char ** argv) {
 
-    fd = open("/dev/pts/8", O_RDWR);
+    fd = open("/dev/pts/5", O_RDWR);
     auto terminal = Terminal();
-    static constexpr auto prompt = std::string_view{"> "};
-
+    static constexpr auto prompt = std::string_view{"\x1B[2K\x1B[1G> "};
 
     vt100_write(prompt.data(), prompt.size());
     while(true) {
@@ -479,7 +486,7 @@ int main(int argc, char ** argv) {
         } else if(result == Terminal::SpinResult::BufferFull) {
             std::cout << "Buffer full truncating input...";
         } else {
-            auto response = std::format("\x1B[2K\x1B[1G{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + prompt.size());
+            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 3);
             vt100_write(response.c_str(), response.size());
         }
     }
