@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -10,6 +11,9 @@
 #include <iostream>
 #include <numeric>
 #include <string_view>
+
+struct IoResult;
+IoResult vt100_write(std::string_view v);
 
 enum class IoStatus {
     Done,
@@ -23,6 +27,51 @@ struct IoResult {
     static constexpr IoResult make_timeout() { return {IoStatus::Timeout, 0};}
     static constexpr IoResult make_done(std::size_t bytes) { return {IoStatus::Done, bytes};}
 };
+
+void print_banner() {
+
+
+    constexpr static std::array<std::bitset<64>, 5> banner = {
+        0b000000000000011111110110111111101100000011111100000011111001100,
+        0b000000010000011000000110110000001100000011000110000110001101100,
+        0b001000111000011111000110111110001100000011000110000111111101100,
+        0b011101111100011000000110110000001100000011000110000110001101100,
+        0b111111111110011000000110111111101111111011111100000110001101100
+    };
+
+    constexpr static std::array<char const * const, 5> text = {
+        "",
+        "",
+        "Timing Board",
+        "Version v1.2",
+        ""
+    };
+
+    static auto constexpr filled = std::string_view{"█"};
+    static auto constexpr gap = std::string_view{" "};
+
+    static constexpr auto orange_color_start = std::size_t{0};
+    static constexpr auto white_colot_start = std::size_t{12};
+    vt100_write("\r\n\r\n");
+    
+    for(auto r = 0; r < 5; ++r) {
+        auto const & row = banner[r];
+        auto const last = row.size() - 1;
+        for (auto i = 0; i <= last; ++i) {
+            if(i == orange_color_start) {
+                vt100_write("\033[38;5;208m");
+            } else if (i == white_colot_start) {
+                vt100_write("\033[0m");
+            }
+            vt100_write(row[last - i] ? filled : gap);
+        }
+        vt100_write(" ");
+        vt100_write(text[r]);
+        vt100_write("\r\n");
+    }
+    vt100_write("\r\n");        
+
+}
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -40,6 +89,14 @@ IoResult vt100_read(void * buffer, std::size_t count) {
 IoResult vt100_write(char const * buffer, std::size_t count) {
     return IoResult::make_done(write(fd, buffer, count));
 }
+
+IoResult vt100_write(std::string_view v) {
+    return vt100_write(v.data(), v.size());
+}
+
+#include <stdio.h>
+#include <stdint.h>
+
 
 template<std::size_t Capacity>
 struct Line {
@@ -172,7 +229,7 @@ class Terminal {
         Shift = 2
     };
 
-    static constexpr char ESC = '\x1B';
+    static constexpr char ESC = '\e';
     static constexpr char CTRL_C = '\x03';
     static constexpr char DEL = '\x7F';
 
@@ -482,9 +539,14 @@ private:
 
 int main(int argc, char ** argv) {
 
-    fd = open("/dev/pts/3", O_RDWR | O_NONBLOCK);
+    fd = open("/dev/pts/5", O_RDWR | O_NONBLOCK);
     auto terminal = Terminal();
-    static constexpr auto prompt = std::string_view{"\x1B[2K\x1B[1G> "};
+
+    print_banner();
+
+    // vt100_write(banner.data(), banner.size());
+
+    static constexpr auto prompt = std::string_view{"\x1B[2K\x1B[1G\e[32mtiming_board>\e[0m "};
 
     vt100_write(prompt.data(), prompt.size());
     while(true) {
@@ -501,7 +563,7 @@ int main(int argc, char ** argv) {
         } else if(result == Terminal::SpinResult::BufferFull) {
             std::cout << "Buffer full truncating input...";
         } else if (result == Terminal::SpinResult::BufferUpdated) {
-            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 2);
+            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 14);
             vt100_write(response.c_str(), response.size());
         }
     }
