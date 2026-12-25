@@ -11,6 +11,8 @@
 #include <iostream>
 #include <numeric>
 #include <string_view>
+#include <ranges>
+#include <cmath>
 
 struct IoResult;
 IoResult vt100_write(std::string_view v);
@@ -96,107 +98,96 @@ IoResult vt100_write(std::string_view v) {
 
 #include <stdio.h>
 #include <stdint.h>
-
+#include <boost/container/static_vector.hpp>
+#include <vector>
 
 template<std::size_t Capacity>
 struct Line {
 
+    using Buffer = std::vector<char>;
+
     bool insert(char c) noexcept {
         
-        if (m_size == Capacity) {
+        if(m_buffer.size() == Capacity) {
             return false;
         }
 
-        if (m_pos != m_size) {
-            auto end = m_size == m_buffer.size() ? &m_buffer[m_size - 1] : &m_buffer[m_size];
-            std::copy(&m_buffer[m_pos], end, &m_buffer[m_pos + 1]);
-        }
-
-        m_buffer[m_pos] = c;
-        ++m_size;
-        ++m_pos;
+        m_pos = std::next(m_buffer.insert(m_pos, c));
 
         return true;
     }
 
     void erase() noexcept {
-        if (m_pos == 0) {
-            return;
-        }
-
-        if (m_pos != m_size) {
-            std::copy(&m_buffer[m_pos], &m_buffer[m_size], &m_buffer[m_pos - 1]);
-        }
-        
-        --m_pos;
-        --m_size;
+        m_pos = m_buffer.erase(std::prev(m_pos));
 
     }
 
     void clear() noexcept {
-        m_size = 0;
-        m_pos = 0;
+        m_buffer.clear();
+        m_pos = m_buffer.begin();
     }
 
-    void move_cursor_by_word(std::int32_t n) {
+    void move_cursor_by_word(std::int32_t const n) noexcept {
 
-        //TODO: Clean this
-        if (m_size == 0) {
-            return;
-        }
+        for(auto i : std::ranges::iota_view{0, std::abs(n)}) {
 
-        auto sign = n < 0 ? -1 : 1;
-        auto mag = n * sign;
+            if(n > 0) {
 
-        for(auto i = std::size_t{0}; i < mag; ++i) {
-            
-            if (sign > 0) {
+                auto const begin = m_pos;
+                auto const end = m_buffer.end();
 
-                if (m_pos == m_size) {
+                if (begin == end) {
                     return;
                 }
 
-                
-                for(auto use_alpha_num = std::isalnum(m_buffer[m_pos]); m_pos != m_size; ++m_pos) {
-                    if (use_alpha_num ^ std::isalnum(m_buffer[m_pos])) {
-                        break;
-                    }
-                }
+                auto const itr = std::adjacent_find(
+                    std::next(begin), end, [](auto const left, auto const right){
+                    return !std::isalnum(left) && std::isalnum(right);
+                });
+
+
+                m_pos = itr + (itr != end);
 
             } else {
                 
-                if (m_pos == 0) {
+                auto const begin = typename Buffer::reverse_iterator{m_pos};
+                auto const end = m_buffer.rend();
+
+                if (begin == end) {
                     return;
                 }
-                
-                
-                for(auto use_alpha_num = std::isalnum(m_buffer[m_pos - 1]); m_pos != 0; --m_pos) {
-                    if (use_alpha_num ^ std::isalnum(m_buffer[m_pos - 1])) {
-                        break;
-                    }
-                }
 
+                auto const itr = std::adjacent_find(
+                    std::next(begin), end, [](auto const left, auto const right){
+                    return std::isalnum(left) && !std::isalnum(right);
+                });
+
+
+                m_pos = (itr + (itr != end)).base();
             }
-            
         }
-
     }
 
-    void move_cursor_relative(std::int32_t n) noexcept {
-            m_pos = std::clamp(m_pos + n, std::int32_t{0}, static_cast<std::int32_t>(m_size));
+    void move_cursor_relative(std::int32_t const n) noexcept {
+        auto const new_pos = std::clamp(
+            static_cast<std::int32_t>(cursor() + n),
+            std::int32_t{0}, static_cast<std::int32_t>(m_buffer.size())
+        );
+
+        m_pos = std::next(m_buffer.begin(), new_pos);
     }
 
 
-    void end() noexcept {
-        m_pos = m_size;
+    void move_cursor_to_end() noexcept {
+        m_pos = m_buffer.end();
     }
 
-    void home() noexcept {
-        m_pos = 0;
+    void move_cursor_to_home() noexcept {
+        m_pos = m_buffer.begin();
     }
 
     std::string_view view() const {
-        return {m_buffer.data(), m_size};
+        return {m_buffer.data(), m_buffer.size()};
     }
 
     static constexpr std::size_t capacity() {
@@ -204,15 +195,13 @@ struct Line {
     }
 
     auto cursor() const noexcept {
-        return m_pos;
+        return std::distance(m_buffer.cbegin(), typename Buffer::const_iterator{m_pos});
     }
 
 private:
 
-    std::size_t m_size = 0;
-    std::int32_t m_pos = 0;
-    std::array<char, Capacity> m_buffer;
-
+    Buffer m_buffer;
+    Buffer::iterator m_pos = m_buffer.begin();
 };
 
 class Terminal {
@@ -496,9 +485,9 @@ private:
                 }
 
                 if (n == 1) {
-                    m_line.home();
+                    m_line.move_cursor_to_home();
                 } else if (n == 4) {
-                    m_line.end();
+                    m_line.move_cursor_to_end();
                 } else {
                     std::cout << std::format("Unhandled jump command {} \r\n", n);
                 }
@@ -537,8 +526,87 @@ private:
     KeyMode m_mode = KeyMode::Normal;
 };
 
+#include <iostream>
+#include <cstring>
+#include <unistd.h>
+#include <arpa/inet.h>
+
+// Telnet Command Bytes
+#define IAC   255  // 0xFF
+#define WILL  251  // 0xFB
+#define WONT  252  // 0xFC
+#define DO    253  // 0xFD
+#define DONT  254  // 0xFE
+
+// Telnet Option Codes
+#define ECHO  1    // 0x01
+#define GA    3    // 0x03 (Go Ahead)
+
+void negotiate_telnet_options(int sockfd) {
+    // IAC WILL GA (255, 251, 3)
+    // Means: "I am willing to send the Go Ahead signal."
+    unsigned char will_ga[] = {IAC, WILL, GA};
+    
+    // IAC WILL ECHO (255, 251, 1)
+    // Means: "I will echo the characters you send back to you."
+    unsigned char will_echo[] = {IAC, WILL, ECHO};
+
+    // Sending the commands
+    if (write(sockfd, will_ga, sizeof(will_ga)) < 0) {
+        perror("Failed to send WILL GA");
+    }
+    
+    if (write(sockfd, will_echo, sizeof(will_echo)) < 0) {
+        perror("Failed to send WILL ECHO");
+    }
+}
+
 int main(int argc, char ** argv) {
 
+    // const char* HOST = "127.0.0.1";
+    // int PORT = 8082;
+
+    // int server_fd, client_socket;
+    // struct sockaddr_in address;
+    // int addrlen = sizeof(address);
+
+    // // Create socket
+    // server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    // if (server_fd == 0) {
+    //     perror("Socket failed");
+    //     return 1;
+    // }
+
+    // // Set address structure
+    // address.sin_family = AF_INET;
+    // address.sin_port = htons(PORT);
+
+    // // Convert IP address
+    // inet_pton(AF_INET, HOST, &address.sin_addr);
+
+    // // Bind
+    // if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
+    //     perror("Bind failed");
+    //     return 1;
+    // }
+
+    // // Listen
+    // if (listen(server_fd, 1) < 0) {
+    //     perror("Listen failed");
+    //     return 1;
+    // }
+
+    // std::cout << "Server is listening..." << std::endl;
+
+    // // Accept connection
+    // client_socket = accept(server_fd, (struct sockaddr*)&address, (socklen_t*)&addrlen);
+    // if (client_socket < 0) {
+    //     perror("Accept failed");
+    //     return 1;
+    // }
+    
+    // negotiate_telnet_options(client_socket);
+    // fd = client_socket;
     fd = open("/dev/pts/5", O_RDWR | O_NONBLOCK);
     auto terminal = Terminal();
 
@@ -552,8 +620,14 @@ int main(int argc, char ** argv) {
     while(true) {
         auto const result = terminal.spin_once();
 
+        
         if(result == Terminal::SpinResult::CommandAvailable) {
             auto s = terminal.line_buffer();
+            if(s == "exit") {
+                // close(client_socket);
+                // close(server_fd);
+                exit(0);
+            }
             vt100_write("\r\n", 2);
             auto response = std::format("Processing Line {} \r\n", s);
             vt100_write(response.c_str(), response.size());
@@ -563,7 +637,8 @@ int main(int argc, char ** argv) {
         } else if(result == Terminal::SpinResult::BufferFull) {
             std::cout << "Buffer full truncating input...";
         } else if (result == Terminal::SpinResult::BufferUpdated) {
-            auto response = std::format("{}{}\x1B[{}G", prompt, terminal.line_buffer(), terminal.line_cursor() + 1 + 14);
+            vt100_write(prompt.data(), prompt.size());
+            auto response = std::format("{}\x1B[{}G", terminal.line_buffer(), terminal.line_cursor() + 1 + 14);
             vt100_write(response.c_str(), response.size());
         }
     }

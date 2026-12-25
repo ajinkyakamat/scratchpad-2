@@ -1,0 +1,9 @@
+build/
+target/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+.vscode/
+/cpp/mycli
+/python/1last_input_history.json
+/output.txt
